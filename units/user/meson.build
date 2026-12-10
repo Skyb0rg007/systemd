@@ -79,6 +79,14 @@ units = [
           'file' : 'systemd-storage-fs@.service.in',
           'conditions' : ['ENABLE_STORAGE'],
         },
+        {
+          'file' : 'systemd-sysupdate-update.service.in',
+          'conditions' : ['ENABLE_SYSUPDATE'],
+        },
+        {
+          'file' : 'systemd-sysupdate-update.timer',
+          'conditions' : ['ENABLE_SYSUPDATE'],
+        },
         { 'file' : 'systemd-tmpfiles-clean.service' },
         { 'file' : 'systemd-tmpfiles-clean.timer' },
         { 'file' : 'systemd-tmpfiles-setup.service' },

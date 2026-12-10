@@ -29,7 +29,8 @@
  * removed/disabled altogether.
  *
  * This is ultimately just a per-component content-addressable database implemented via a special directory
- * in /var/lib/systemd/sysupdate/ that carries symlinks to store the data. Whenever we drop a file into the
+ * in /var/lib/systemd/sysupdate/ (or $XDG_STATE_HOME/systemd/sysupdate/ in user mode) that carries symlinks
+ * to store the data. Whenever we drop a file into the
  * system we create an entry in it. An entry symlink's filename is a SHA256 hash of the symlink's target. The
  * target encodes the directory of the transfer file used, suffixed by the pattern used by the transfer
  * file. If a transfer file lists multiple patterns, multiple entries are generated, one for each pattern.
@@ -60,15 +61,16 @@ static int context_installdb_acquire_fd(Context *c, bool make) {
                 return 1;
 
         _cleanup_free_ char *j = NULL;
-        const char *p;
         if (c->component) {
-                j = strjoin("/var/lib/systemd/sysupdate/installdb.", c->component);
+                j = strjoin("installdb.", c->component);
                 if (!j)
                         return log_oom();
+        }
 
-                p = j;
-        } else
-                p = "/var/lib/systemd/sysupdate/installdb";
+        _cleanup_free_ char *p = NULL;
+        int r = sysupdate_state_dir(context_config_scope(c), j ?: "installdb", &p);
+        if (r < 0)
+                return log_error_errno(r, "Failed to determine install database path: %m");
 
         ChaseFlags flags = CHASE_MUST_BE_DIRECTORY|CHASE_PREFIX_ROOT;
 
@@ -436,8 +438,13 @@ int installdb_list_components(Context *context, char ***ret) {
         assert(context);
         assert(ret);
 
+        _cleanup_free_ char *p = NULL;
+        r = sysupdate_state_dir(context_config_scope(context), /* suffix= */ NULL, &p);
+        if (r < 0)
+                return log_error_errno(r, "Failed to determine install database path: %m");
+
         _cleanup_close_ int dir_fd = chase_and_open(
-                        "/var/lib/systemd/sysupdate",
+                        p,
                         context->root,
                         CHASE_MUST_BE_DIRECTORY|CHASE_PREFIX_ROOT,
                         O_DIRECTORY,
@@ -447,12 +454,12 @@ int installdb_list_components(Context *context, char ***ret) {
                 return 0;
         }
         if (dir_fd < 0)
-                return log_error_errno(dir_fd, "Failed to open '/var/lib/systemd/sysupdate/': %m");
+                return log_error_errno(dir_fd, "Failed to open '%s': %m", p);
 
         _cleanup_free_ DirectoryEntries *de = NULL;
         r = readdir_all(dir_fd, RECURSE_DIR_ENSURE_TYPE|RECURSE_DIR_MUST_BE_DIRECTORY, &de);
         if (r < 0)
-                return log_error_errno(r, "Failed to enumerate installdb directory '/var/lib/systemd/sysupdate/': %m");
+                return log_error_errno(r, "Failed to enumerate installdb directory '%s': %m", p);
 
         _cleanup_strv_free_ char **l = NULL;
         FOREACH_ARRAY(_d, de->entries, de->n_entries) {

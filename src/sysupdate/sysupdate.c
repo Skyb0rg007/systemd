@@ -58,6 +58,7 @@
 #include "verbs.h"
 #include "xattr-match.h"
 
+static RuntimeScope arg_runtime_scope = RUNTIME_SCOPE_SYSTEM;
 static char *arg_definitions = NULL;
 static bool arg_sync = true;
 static uint64_t arg_instances_max = UINT64_MAX;
@@ -95,6 +96,7 @@ COMMAND(
 
 #define CONTEXT_NULL                                              \
         (Context) {                                               \
+                .runtime_scope = RUNTIME_SCOPE_SYSTEM,            \
                 .component_info = COMPONENT_NULL,                 \
                 .sync = true,                                     \
                 .instances_max = UINT64_MAX,                      \
@@ -156,6 +158,7 @@ static int context_from_cmdline(Context *ret) {
 
         _cleanup_(context_done) Context context = CONTEXT_NULL;
 
+        context.runtime_scope = arg_runtime_scope;
         context.instances_max = arg_instances_max;
         context.sync = arg_sync;
         context.reboot = arg_reboot;
@@ -199,6 +202,7 @@ static int context_from_base(const Context *base, Context *ret) {
 
         _cleanup_(context_done) Context context = CONTEXT_NULL;
 
+        context.runtime_scope = base->runtime_scope;
         context.instances_max = base->instances_max;
         context.sync = base->sync;
         context.reboot = base->reboot;
@@ -392,12 +396,24 @@ static int read_transfers(
         return 0;
 }
 
+RuntimeScope context_config_scope(const Context *c) {
+        assert(c);
+
+        /* Returns the scope to use for locating definitions and state. If we operate on an alternative root
+         * directory or image, that's always an OS tree, hence use the system paths below it, even if we
+         * otherwise run in user mode. */
+        if (c->root || c->image)
+                return RUNTIME_SCOPE_SYSTEM;
+
+        return c->runtime_scope;
+}
+
 static bool context_operates_on_host(const Context *c) {
         assert(c);
 
         /* Component providers describe the running system, hence only consult them if we operate on the
-         * host, and not when an explicit definitions directory was specified. */
-        return !c->root && !c->image && !c->definitions;
+         * host in system mode, and not when an explicit definitions directory was specified. */
+        return c->runtime_scope == RUNTIME_SCOPE_SYSTEM && !c->root && !c->image && !c->definitions;
 }
 
 static int context_read_definitions_from_provider(Context *c, const char *node) {
@@ -479,7 +495,7 @@ static int read_component(Context *c) {
         if (c->definitions || !c->component)
                 return 0;
 
-        return component_read_definition(&c->component_info, c->component, c->root);
+        return component_read_definition(&c->component_info, c->component, context_config_scope(c), c->root);
 }
 
 typedef enum ReadDefinitionsFlags {
@@ -494,29 +510,23 @@ static int context_read_definitions(Context *c, const char* node, ReadDefinition
 
         assert(c);
 
-        if (c->definitions)
+        if (c->definitions) {
                 dirs = strv_new(c->definitions);
-        else if (c->component) {
-                char **l = CONF_PATHS_STRV("");
-                size_t i = 0;
-
-                dirs = new0(char*, strv_length(l) + 1);
                 if (!dirs)
                         return log_oom();
+        } else {
+                _cleanup_free_ char *suffix = NULL;
 
-                STRV_FOREACH(dir, l) {
-                        char *j;
-
-                        j = strjoin(*dir, "sysupdate.", c->component, ".d");
-                        if (!j)
+                if (c->component) {
+                        suffix = strjoin("sysupdate.", c->component, ".d");
+                        if (!suffix)
                                 return log_oom();
-
-                        dirs[i++] = j;
                 }
-        } else
-                dirs = strv_new(CONF_PATHS("sysupdate.d"));
-        if (!dirs)
-                return log_oom();
+
+                r = sysupdate_config_dirs(context_config_scope(c), suffix ?: "sysupdate.d", &dirs);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to determine definition directories: %m");
+        }
 
         r = read_component(c);
         if (r < 0)
@@ -1687,6 +1697,7 @@ static int enumerate_image_class(Context *context, RuntimeScope runtime_scope, T
                 if (r < 0)
                         return r;
 
+                image_context.runtime_scope = context->runtime_scope;
                 image_context.verify = context->verify;
                 image_context.offline = true;
 
@@ -1811,7 +1822,7 @@ static int context_enumerate_targets(Context *context, Set **targets) {
         assert(context);
 
         FOREACH_ARRAY(class, discoverable_classes, ELEMENTSOF(discoverable_classes)) {
-                r = enumerate_image_class(context, RUNTIME_SCOPE_SYSTEM, *class, targets);
+                r = enumerate_image_class(context, context->runtime_scope, *class, targets);
                 if (r < 0)
                         return r;
         }
@@ -1843,7 +1854,7 @@ static int context_load_paths_from_target(Context *context) {
                 Image *image, *selected_image = NULL;
 
                 /* These are all image-based target classes, so first find the corresponding image. */
-                r = image_discover(RUNTIME_SCOPE_SYSTEM, (ImageClass) context->target_identifier.class, /* root= */ NULL, &images);
+                r = image_discover(context->runtime_scope, (ImageClass) context->target_identifier.class, /* root= */ NULL, &images);
                 if (r < 0)
                         return r;
 
@@ -1864,6 +1875,7 @@ static int context_load_paths_from_target(Context *context) {
                         if (r < 0)
                                 return r;
 
+                        image_context.runtime_scope = context->runtime_scope;
                         image_context.verify = context->verify;
                         image_context.offline = true;
 
@@ -2362,6 +2374,17 @@ static int verify_polkit(Context *context, sd_varlink *link, const char *action,
 
         assert(context);
 
+        if (context->runtime_scope == RUNTIME_SCOPE_USER) {
+                /* In user mode we only serve our own user (and root), there's no polkit involved. */
+                r = varlink_check_peer_privilege(link);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        return -EPERM;
+
+                return 1;
+        }
+
         if (!s->system_bus) {
                 r = sd_bus_open_system_with_description(&s->system_bus, "sysupdate-system");
                 if (r < 0)
@@ -2613,26 +2636,33 @@ static int verb_features(int argc, char *argv[], uintptr_t _data, void *userdata
 
 static int make_dropin_dir(Context *c, char **ret) {
         _cleanup_free_ char *dir = NULL;
+        int r;
 
         assert(c);
         assert(ret);
 
         /* Returns the (writable) directory where feature definitions live, so that we can drop our
          * 'Enabled=' override right next to them. This mirrors the directory logic in
-         * context_read_definitions(), but settles on a single writable location below /etc. */
+         * context_read_definitions(), but settles on a single writable location below /etc (or
+         * $XDG_CONFIG_HOME in user mode). */
 
-        if (c->definitions)
+        if (c->definitions) {
                 dir = strdup(c->definitions); /* --root= is not supported for this for now */
-        else if (c->component) {
-                _cleanup_free_ char *n = strjoin("sysupdate.", c->component, ".d");
-                if (!n)
+                if (!dir)
                         return log_oom();
+        } else {
+                _cleanup_free_ char *n = NULL;
 
-                dir = path_join(c->root, SYSCONF_DIR, n);
-        } else
-                dir = path_join(c->root, SYSCONF_DIR "/sysupdate.d");
-        if (!dir)
-                return log_oom();
+                if (c->component) {
+                        n = strjoin("sysupdate.", c->component, ".d");
+                        if (!n)
+                                return log_oom();
+                }
+
+                r = sysupdate_persistent_config_dir(context_config_scope(c), c->root, n ?: "sysupdate.d", &dir);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to determine configuration directory: %m");
+        }
 
         *ret = TAKE_PTR(dir);
         return 0;
@@ -2891,6 +2921,8 @@ static int vl_method_list_features(sd_varlink *link, sd_json_variant *parameters
 
         assert(link);
 
+        context.runtime_scope = arg_runtime_scope;
+
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "target", SD_JSON_VARIANT_OBJECT, dispatch_target_identifier, voffsetof(context, target_identifier), SD_JSON_MANDATORY },
                 {},
@@ -2999,6 +3031,8 @@ static int vl_method_check_new(sd_varlink *link, sd_json_variant *parameters, sd
         int r;
 
         assert(link);
+
+        context.runtime_scope = arg_runtime_scope;
 
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "target", SD_JSON_VARIANT_OBJECT, dispatch_target_identifier, voffsetof(context, target_identifier), SD_JSON_MANDATORY },
@@ -3444,6 +3478,10 @@ static int verb_pending_or_reboot(int argc, char *argv[], uintptr_t _data, void 
         if (r < 0)
                 return r;
 
+        if (context.runtime_scope != RUNTIME_SCOPE_SYSTEM)
+                return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                       "The '%s' operation only applies to the booted OS version, and is not supported in user mode.", argv[0]);
+
         if (context.image || context.root)
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
                                        "The --root=/--image= switches may not be combined with the '%s' operation.", argv[0]);
@@ -3507,7 +3545,7 @@ static int context_list_components(Context *context, char ***ret_component_names
         assert(context);
 
         _cleanup_strv_free_ char **z = NULL;
-        r = get_component_list(context->root, &z);
+        r = get_component_list(context_config_scope(context), context->root, &z);
         if (r < 0)
                 return r;
 
@@ -3786,6 +3824,8 @@ static int vl_method_list_targets(sd_varlink *link, sd_json_variant *parameters,
 
         assert(link);
 
+        context.runtime_scope = arg_runtime_scope;
+
         r = sd_varlink_dispatch(link, parameters, /* dispatch_table= */ NULL, /* userdata= */ NULL);
         if (r != 0)
                 return r;
@@ -4008,10 +4048,11 @@ static int verb_enable_component(int argc, char *argv[], uintptr_t _data, void *
         }
 
         /* Component definition files live directly below the configuration directories, hence the drop-in
-         * goes right next to them below /etc. */
-        _cleanup_free_ char *dropin_dir = path_join(context.root, SYSCONF_DIR);
-        if (!dropin_dir)
-                return log_oom();
+         * goes right next to them below /etc (or $XDG_CONFIG_HOME in user mode). */
+        _cleanup_free_ char *dropin_dir = NULL;
+        r = sysupdate_persistent_config_dir(context_config_scope(&context), context.root, /* suffix= */ NULL, &dropin_dir);
+        if (r < 0)
+                return log_error_errno(r, "Failed to determine configuration directory: %m");
 
         STRV_FOREACH(name, arguments) {
                 _cleanup_free_ char *fname = strjoin("sysupdate.", *name, ".component");
@@ -4055,6 +4096,14 @@ static int parse_argv(int argc, char *argv[], char ***remaining_args) {
 
                 OPTION_COMMON_VERSION:
                         return version();
+
+                OPTION_COMMON_SYSTEM:
+                        arg_runtime_scope = RUNTIME_SCOPE_SYSTEM;
+                        break;
+
+                OPTION_COMMON_USER:
+                        arg_runtime_scope = RUNTIME_SCOPE_USER;
+                        break;
 
                 OPTION('C', "component", "NAME",
                        "Select component to update"):
@@ -4223,6 +4272,9 @@ static int parse_argv(int argc, char *argv[], char ***remaining_args) {
                 if (arg_definitions)
                         return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "The --definitions= and --component=/--component-all/--component-suggested switches may not be combined.");
         }
+
+        if (arg_runtime_scope == RUNTIME_SCOPE_USER && arg_reboot)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "The --reboot switch may not be combined with --user, as automatic reboots only apply to the booted OS version.");
 
         r = sd_varlink_invocation(SD_VARLINK_ALLOW_ACCEPT);
         if (r < 0)

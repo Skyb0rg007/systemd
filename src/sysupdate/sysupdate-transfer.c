@@ -7,6 +7,7 @@
 #include "sd-daemon.h"
 #include "sd-id128.h"
 #include "sd-json.h"
+#include "sd-path.h"
 
 #include "alloc-util.h"
 #include "build-path.h"
@@ -38,6 +39,7 @@
 #include "pidref.h"
 #include "process-util.h"
 #include "rm-rf.h"
+#include "runtime-scope.h"
 #include "sha256.h"
 #include "signal-util.h"
 #include "specifier.h"
@@ -135,6 +137,48 @@ Transfer* transfer_new(Context *ctx) {
         return t;
 }
 
+static int specifier_sd_path(char specifier, const void *data, const char *root, const void *userdata, char **ret) {
+        assert(ret);
+
+        return sd_path_lookup(PTR_TO_UINT(data), /* suffix= */ NULL, ret);
+}
+
+/* In addition to the usual system and temporary directory specifiers we support the well-known directory
+ * specifiers also known from unit files, resolved according to the runtime scope we operate in. This allows
+ * writing transfer definitions such as Path=%S/machines/ that work both in system and in user mode. */
+static const Specifier system_specifier_table[] = {
+        { 'h', specifier_user_home, NULL                                           },
+        { 'C', specifier_sd_path,   UINT_TO_PTR(SD_PATH_SYSTEM_STATE_CACHE)        },
+        { 'E', specifier_sd_path,   UINT_TO_PTR(SD_PATH_SYSTEM_CONFIGURATION)      },
+        { 'S', specifier_sd_path,   UINT_TO_PTR(SD_PATH_SYSTEM_STATE_PRIVATE)      },
+        { 't', specifier_sd_path,   UINT_TO_PTR(SD_PATH_SYSTEM_RUNTIME)            },
+
+        COMMON_SYSTEM_SPECIFIERS,
+        COMMON_CREDS_SPECIFIERS(RUNTIME_SCOPE_SYSTEM),
+        COMMON_TMP_SPECIFIERS,
+        {}
+};
+
+static const Specifier user_specifier_table[] = {
+        { 'h', specifier_user_home, NULL                                           },
+        { 'C', specifier_sd_path,   UINT_TO_PTR(SD_PATH_USER_STATE_CACHE)          },
+        { 'E', specifier_sd_path,   UINT_TO_PTR(SD_PATH_USER_CONFIGURATION)        },
+        { 'S', specifier_sd_path,   UINT_TO_PTR(SD_PATH_USER_STATE_PRIVATE)        },
+        { 't', specifier_sd_path,   UINT_TO_PTR(SD_PATH_USER_RUNTIME)              },
+
+        COMMON_SYSTEM_SPECIFIERS,
+        COMMON_CREDS_SPECIFIERS(RUNTIME_SCOPE_USER),
+        COMMON_TMP_SPECIFIERS,
+        {}
+};
+
+static const Specifier* transfer_specifier_table(const Transfer *t) {
+        assert(t);
+        assert(t->context);
+
+        return context_config_scope(t->context) == RUNTIME_SCOPE_USER ? user_specifier_table : system_specifier_table;
+}
+
 static int config_parse_transfer_protect_version(
                 const char *unit,
                 const char *filename,
@@ -217,7 +261,7 @@ static int config_parse_current_symlink(
                 return 0;
         }
 
-        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, t->context->root, /* userdata= */ NULL, &resolved);
+        r = specifier_printf(rvalue, PATH_MAX-1, transfer_specifier_table(t), t->context->root, /* userdata= */ NULL, &resolved);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in CurrentSymlink=, ignoring: %s", rvalue);
@@ -344,7 +388,7 @@ static int config_parse_resource_pattern(
                 if (r == 0)
                         break;
 
-                r = specifier_printf(word, NAME_MAX, system_and_tmp_specifier_table, t->context->root, /* userdata= */ NULL, &resolved);
+                r = specifier_printf(word, NAME_MAX, transfer_specifier_table(t), t->context->root, /* userdata= */ NULL, &resolved);
                 if (r < 0) {
                         log_syntax(unit, LOG_WARNING, filename, line, r,
                                    "Failed to expand specifiers in MatchPattern=, ignoring: %s", rvalue);
@@ -391,7 +435,7 @@ static int config_parse_resource_path(
 
         assert(rvalue);
 
-        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, t->context->root, /* userdata= */ NULL, &resolved);
+        r = specifier_printf(rvalue, PATH_MAX-1, transfer_specifier_table(t), t->context->root, /* userdata= */ NULL, &resolved);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in Path=, ignoring: %s", rvalue);
@@ -529,7 +573,7 @@ static int config_parse_resource_manifest_path(
         }
 
         _cleanup_free_ char *resolved = NULL;
-        r = specifier_printf(rvalue, PATH_MAX-1, system_and_tmp_specifier_table, t->context->root, /* userdata= */ NULL, &resolved);
+        r = specifier_printf(rvalue, PATH_MAX-1, transfer_specifier_table(t), t->context->root, /* userdata= */ NULL, &resolved);
         if (r < 0) {
                 log_syntax(unit, LOG_WARNING, filename, line, r,
                            "Failed to expand specifiers in ManifestPath=, ignoring: %s", rvalue);
@@ -609,6 +653,12 @@ static int transfer_finalize(Transfer *t, const char *origin, unsigned line, Has
         if (!RESOURCE_IS_TARGET(t->target.type))
                 return log_syntax(NULL, LOG_ERR, origin, line, SYNTHETIC_ERRNO(EINVAL),
                                   "Target Type= must be one of partition, regular-file, directory, subvolume.");
+
+        /* Partitions require raw access to block devices, which is not available to unprivileged users */
+        if (t->context->runtime_scope != RUNTIME_SCOPE_SYSTEM &&
+            (t->source.type == RESOURCE_PARTITION || t->target.type == RESOURCE_PARTITION))
+                return log_syntax(NULL, LOG_ERR, origin, line, SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                  "Partition sources and targets are not supported in user mode, refusing.");
 
         if (t->target.type == RESOURCE_PARTITION && !t->target.partition_type_set) {
                 t->target.partition_type = gpt_partition_type_from_uuid(SD_GPT_LINUX_GENERIC);

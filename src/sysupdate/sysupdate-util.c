@@ -8,7 +8,9 @@
 #include "constants.h"
 #include "log.h"
 #include "login-util.h"
+#include "path-lookup.h"
 #include "path-util.h"
+#include "runtime-scope.h"
 #include "set.h"
 #include "string-util.h"
 #include "strv.h"
@@ -57,6 +59,144 @@ bool component_name_valid(const char *c) {
         return filename_is_valid(j);
 }
 
+int sysupdate_config_dirs(RuntimeScope scope, const char *suffix, char ***ret) {
+        _cleanup_strv_free_ char **dirs = NULL;
+        int r;
+
+        assert(ret);
+
+        /* Returns the directories to search for sysupdate definitions in, in order of decreasing priority,
+         * each suffixed with the specified suffix (if any). In system mode these are the usual
+         * /etc/, /run/, /usr/local/lib/, /usr/lib/ directories. In user mode these are the XDG config
+         * directories ($XDG_CONFIG_HOME/, $XDG_CONFIG_DIRS), the runtime directory ($XDG_RUNTIME_DIR/), and
+         * the XDG data directories ($XDG_DATA_HOME/, $XDG_DATA_DIRS). */
+
+        switch (scope) {
+
+        case RUNTIME_SCOPE_SYSTEM:
+                dirs = strv_copy(CONF_PATHS_STRV(""));
+                if (!dirs)
+                        return -ENOMEM;
+                break;
+
+        case RUNTIME_SCOPE_USER: {
+                _cleanup_strv_free_ char **data_dirs = NULL;
+                _cleanup_free_ char *runtime_dir = NULL;
+
+                r = user_search_dirs(/* suffix= */ NULL, &dirs, &data_dirs);
+                if (r < 0)
+                        return r;
+
+                r = xdg_user_runtime_dir(/* suffix= */ NULL, &runtime_dir);
+                if (r < 0 && r != -ENXIO) /* -ENXIO: $XDG_RUNTIME_DIR not set */
+                        return r;
+                if (runtime_dir) {
+                        r = strv_consume(&dirs, TAKE_PTR(runtime_dir));
+                        if (r < 0)
+                                return r;
+                }
+
+                r = strv_extend_strv_consume(&dirs, TAKE_PTR(data_dirs), /* filter_duplicates= */ true);
+                if (r < 0)
+                        return r;
+
+                r = path_strv_make_absolute_cwd(dirs);
+                if (r < 0)
+                        return r;
+                break;
+        }
+
+        default:
+                return -EOPNOTSUPP;
+        }
+
+        if (!isempty(suffix))
+                STRV_FOREACH(d, dirs) {
+                        char *j = path_join(*d, suffix);
+                        if (!j)
+                                return -ENOMEM;
+
+                        free_and_replace(*d, j);
+                }
+
+        strv_uniq(dirs);
+
+        *ret = TAKE_PTR(dirs);
+        return 0;
+}
+
+int sysupdate_persistent_config_dir(RuntimeScope scope, const char *root, const char *suffix, char **ret) {
+        _cleanup_free_ char *d = NULL;
+        int r;
+
+        assert(ret);
+
+        /* Returns the writable directory where the administrator (or user) places their own definitions and
+         * drop-ins, i.e. /etc/ in system mode and $XDG_CONFIG_HOME/ in user mode. --root= is only supported
+         * in system mode. */
+
+        switch (scope) {
+
+        case RUNTIME_SCOPE_SYSTEM:
+                d = path_join(root, SYSCONF_DIR, suffix);
+                if (!d)
+                        return -ENOMEM;
+                break;
+
+        case RUNTIME_SCOPE_USER:
+                if (!empty_or_root(root))
+                        return -EOPNOTSUPP;
+
+                r = xdg_user_config_dir(suffix, &d);
+                if (r < 0)
+                        return r;
+                break;
+
+        default:
+                return -EOPNOTSUPP;
+        }
+
+        *ret = TAKE_PTR(d);
+        return 0;
+}
+
+int sysupdate_state_dir(RuntimeScope scope, const char *suffix, char **ret) {
+        _cleanup_free_ char *j = NULL;
+        int r;
+
+        assert(ret);
+
+        /* Returns the directory sysupdate stores its persistent state in (i.e. the install database),
+         * i.e. /var/lib/systemd/sysupdate/ in system mode and $XDG_STATE_HOME/systemd/sysupdate/ in user
+         * mode. The returned path is not prefixed with any root directory. */
+
+        j = path_join("systemd/sysupdate", suffix);
+        if (!j)
+                return -ENOMEM;
+
+        switch (scope) {
+
+        case RUNTIME_SCOPE_SYSTEM: {
+                char *d = path_join("/var/lib", j);
+                if (!d)
+                        return -ENOMEM;
+
+                *ret = d;
+                return 0;
+        }
+
+        case RUNTIME_SCOPE_USER:
+                r = sd_path_lookup(SD_PATH_USER_STATE_PRIVATE, j, ret);
+                if (r < 0)
+                        return r;
+
+                return 0;
+
+        default:
+                return -EOPNOTSUPP;
+        }
+}
+
 static int add_component_name(ConfFile *e, const char *suffix, Set **names) {
         int r;
 
@@ -89,10 +229,15 @@ static int add_component_name(ConfFile *e, const char *suffix, Set **names) {
         return 0;
 }
 
-int get_component_list(const char *root, char ***ret) {
+int get_component_list(RuntimeScope scope, const char *root, char ***ret) {
         int r;
 
         assert(ret);
+
+        _cleanup_strv_free_ char **dirs = NULL;
+        r = sysupdate_config_dirs(scope, /* suffix= */ NULL, &dirs);
+        if (r < 0)
+                return r;
 
         ConfFile **directories = NULL;
         size_t n_directories = 0;
@@ -102,7 +247,7 @@ int get_component_list(const char *root, char ***ret) {
                         ".d",
                         root,
                         CONF_FILES_DIRECTORY|CONF_FILES_WARN,
-                        (const char * const *) CONF_PATHS_STRV(""),
+                        (const char * const *) dirs,
                         &directories,
                         &n_directories);
         if (r < 0)
@@ -117,7 +262,7 @@ int get_component_list(const char *root, char ***ret) {
                         ".component",
                         root,
                         CONF_FILES_REGULAR|CONF_FILES_FILTER_MASKED|CONF_FILES_WARN,
-                        (const char * const *) CONF_PATHS_STRV(""),
+                        (const char * const *) dirs,
                         &files,
                         &n_files);
         if (r < 0)

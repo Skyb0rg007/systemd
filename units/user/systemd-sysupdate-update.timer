@@ -1,0 +1,26 @@
+#  SPDX-License-Identifier: LGPL-2.1-or-later
+#
+#  This file is part of systemd.
+#
+#  systemd is free software; you can redistribute it and/or modify it
+#  under the terms of the GNU Lesser General Public License as published by
+#  the Free Software Foundation; either version 2.1 of the License, or
+#  (at your option) any later version.
+
+[Unit]
+Description=Automatic Per-User Update
+Documentation=man:systemd-sysupdate-update.service(8)
+
+[Timer]
+# Trigger the update 15min after the user service manager started, and then – on
+# average – every 6h, but randomly distributed in a 2h…6h interval. In addition
+# trigger things persistently once on each Saturday, to ensure that even for
+# users that are never logged in for long we have a chance to do the update.
+OnStartupSec=15min
+OnUnitActiveSec=2h
+OnCalendar=Sat
+RandomizedDelaySec=4h
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -10,12 +10,14 @@
 #include "hashmap.h"
 #include "json-util.h"
 #include "log.h"
+#include "path-util.h"
 #include "runtime-scope.h"
 #include "string-table.h"
 #include "string-util.h"
 #include "strv.h"
 #include "sysupdate-component.h"
 #include "sysupdate-config.h"
+#include "sysupdate-util.h"
 
 void component_done(Component *c) {
         assert(c);
@@ -28,7 +30,7 @@ void component_done(Component *c) {
         c->protected_versions = strv_free(c->protected_versions);
 }
 
-int component_read_definition(Component *c, const char *name, const char *root) {
+int component_read_definition(Component *c, const char *name, RuntimeScope scope, const char *root) {
         int r;
 
         assert(c);
@@ -36,6 +38,22 @@ int component_read_definition(Component *c, const char *name, const char *root) 
 
         _cleanup_free_ char *j = strjoin("sysupdate.", name, ".component");
         if (!j)
+                return log_oom();
+
+        _cleanup_strv_free_ char **dirs = NULL;
+        r = sysupdate_config_dirs(scope, /* suffix= */ NULL, &dirs);
+        if (r < 0)
+                return log_error_errno(r, "Failed to determine configuration directories: %m");
+
+        _cleanup_strv_free_ char **files = NULL;
+        STRV_FOREACH(d, dirs) {
+                r = strv_consume(&files, path_join(*d, j));
+                if (r < 0)
+                        return log_oom();
+        }
+
+        _cleanup_free_ char *dropin_dirname = strjoin(j, ".d");
+        if (!dropin_dirname)
                 return log_oom();
 
         ConfigTableItem table[] = {
@@ -63,10 +81,12 @@ int component_read_definition(Component *c, const char *name, const char *root) 
         };
 
         _cleanup_hashmap_free_ Hashmap *stats_by_path = NULL;
-        r = config_parse_standard_file_with_dropins_full(
+        r = config_parse_many_full(
+                        (const char* const*) files,
+                        (const char* const*) dirs,
+                        dropin_dirname,
                         root,
                         /* root_fd= */ -EBADF,
-                        j,
                         "Component\0",
                         config_item_table_lookup, table,
                         CONFIG_PARSE_WARN,

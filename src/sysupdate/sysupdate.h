@@ -2,6 +2,7 @@
 #pragma once
 
 #include "host-properties.h"
+#include "runtime-scope.h"
 #include "sysupdate-component.h"
 #include "sysupdate-forward.h"
 #include "sysupdate-target.h"
@@ -19,6 +20,7 @@ typedef enum SelectMode {
 
 typedef struct Context {
         /* Parameters/Command line arguments: */
+        RuntimeScope runtime_scope;
         char *definitions;
         bool sync;
         uint64_t instances_max;
@@ -71,5 +73,7 @@ typedef struct Context {
 } Context;
 
 void context_done(Context *c);
+
+RuntimeScope context_config_scope(const Context *c);
 
 bool component_version_is_protected(const Context *c, const char *version);

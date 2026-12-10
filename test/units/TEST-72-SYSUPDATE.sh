@@ -3613,4 +3613,64 @@ rm -f "$WORKDIR/provider-d.json"
 compfeat_cleanup
 restore_machine_info
 
+# Test --user mode: definitions are read from the per-user configuration directories, specifiers resolve to
+# per-user directories, and the install database is kept below $XDG_STATE_HOME. Operations that only make
+# sense for the booted OS, as well as partitions, are refused.
+if id testuser >/dev/null 2>&1; then
+    USERHOME="$(mktemp -d /var/tmp/test-72-user-XXXXXX)"
+
+    user_sysupdate() {
+        setpriv --reuid=testuser --init-groups \
+                env -u XDG_CONFIG_DIRS -u XDG_DATA_DIRS -u XDG_RUNTIME_DIR HOME="$USERHOME" \
+                "$SYSUPDATE" --user "$@"
+    }
+
+    mkdir -p "$USERHOME/.config/sysupdate.d" "$USERHOME/source"
+    for v in 1 2; do
+        echo "$v" >"$USERHOME/source/app_$v.raw"
+    done
+    cat >"$USERHOME/.config/sysupdate.d/50-app.transfer" <<EOF
+[Transfer]
+Verify=no
+
+[Source]
+Type=regular-file
+Path=$USERHOME/source
+MatchPattern=app_@v.raw
+
+[Target]
+Type=regular-file
+Path=%S/apps
+MatchPattern=app_@v.raw
+CurrentSymlink=app.raw
+EOF
+    chown -R testuser "$USERHOME"
+
+    user_sysupdate --json=short list | jq -e '.all == ["2", "1"]' >/dev/null
+    user_sysupdate update
+    cmp "$USERHOME/source/app_2.raw" "$USERHOME/.local/state/apps/app_2.raw"
+    test "$(readlink "$USERHOME/.local/state/apps/app.raw")" = "app_2.raw"
+    test -d "$USERHOME/.local/state/systemd/sysupdate/installdb"
+    user_sysupdate --json=short list | jq -e '.current == "2"' >/dev/null
+
+    (! user_sysupdate pending) |& grep -F 'not supported in user mode' >/dev/null
+    (! user_sysupdate --reboot update) |& grep -F 'may not be combined with --user' >/dev/null
+
+    cat >"$USERHOME/.config/sysupdate.d/60-part.transfer" <<EOF
+[Source]
+Type=regular-file
+Path=$USERHOME/source
+MatchPattern=app_@v.raw
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=app_@v
+EOF
+    chown testuser "$USERHOME/.config/sysupdate.d/60-part.transfer"
+    (! user_sysupdate list) |& grep -F 'not supported in user mode' >/dev/null
+
+    rm -rf "$USERHOME"
+fi
+
 touch /testok
