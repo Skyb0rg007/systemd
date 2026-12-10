@@ -29,6 +29,8 @@ local -a opts=(
     '--no-pager[Do not pipe output into a pager]'
     '--no-legend[Do not show the headers and footers]'
     '--no-ask-password[Do not prompt for password]'
+    '(--user)--system[Talk to the system update service]'
+    '(--system)--user[Talk to the per-user update service]'
     '(-H --host)'{-H+,--host=}'[Operate on remote host]:userathost:_sd_hosts_or_user_at_host'
     '--reboot[Reboot after updating to newer version]'
     '--offline[Do not fetch metadata from the network]'

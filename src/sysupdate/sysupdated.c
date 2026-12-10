@@ -58,7 +58,7 @@ typedef struct Manager {
 
         char *notify_socket_path;
 
-        RuntimeScope runtime_scope; /* For now only RUNTIME_SCOPE_SYSTEM */
+        RuntimeScope runtime_scope;
 } Manager;
 
 /* Forward declare so that jobs can call it on exit */
@@ -440,6 +440,7 @@ static int job_start(Job *j) {
                 const char *cmd[] = {
                         "systemd-sysupdate",
                         "--json=short",
+                        NULL, /* maybe --user */
                         NULL, /* maybe --verify=no */
                         NULL, /* maybe --component=, --root=, or --image= */
                         NULL, /* maybe --offline */
@@ -453,6 +454,9 @@ static int job_start(Job *j) {
                         log_error_errno(errno, "setenv() failed: %m");
                         _exit(EXIT_FAILURE);
                 }
+
+                if (j->manager->runtime_scope == RUNTIME_SCOPE_USER)
+                        cmd[k++] = "--user";
 
                 if (getenv_bool("SYSTEMD_SYSUPDATE_NO_VERIFY") > 0)
                         cmd[k++] = "--verify=no"; /* For testing */
@@ -752,14 +756,16 @@ static int target_new(Manager *m, TargetClass class, const char *name, const cha
         return 0;
 }
 
-static int sysupdate_run_simple(sd_json_variant **ret, Target *t, ...) {
+static int sysupdate_run_simple(Manager *m, sd_json_variant **ret, Target *t, ...) {
         _cleanup_close_pair_ int pipe[2] = EBADF_PAIR;
         _cleanup_(pidref_done_sigkill_wait) PidRef pid = PIDREF_NULL;
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *v = NULL;
         _cleanup_free_ char *target_arg = NULL;
         int r;
 
+        assert(m);
         assert(ret);
+        assert(!t || t->manager == m);
 
         if (t) {
                 r = target_get_argument(t, &target_arg);
@@ -791,6 +797,11 @@ static int sysupdate_run_simple(sd_json_variant **ret, Target *t, ...) {
                 }
 
                 if (strv_extend(&args, "--json=short") < 0) {
+                        log_oom();
+                        _exit(EXIT_FAILURE);
+                }
+
+                if (m->runtime_scope == RUNTIME_SCOPE_USER && strv_extend(&args, "--user") < 0) {
                         log_oom();
                         _exit(EXIT_FAILURE);
                 }
@@ -1316,7 +1327,7 @@ static int target_method_get_version(sd_bus_message *msg, void *userdata, sd_bus
         sd_json_variant *version_json;
         int r;
 
-        r = sysupdate_run_simple(&v, t, "--offline", "list", NULL);
+        r = sysupdate_run_simple(t->manager, &v, t, "--offline", "list", NULL);
         if (r < 0)
                 return log_error_errno(r, "Failed to run 'systemd-sysupdate list': %m");
 
@@ -1340,7 +1351,7 @@ static int target_get_appstream(Target *t, char ***ret) {
         sd_json_variant *appstream_url_json;
         int r;
 
-        r = sysupdate_run_simple(&v, t, "--offline", "list", NULL);
+        r = sysupdate_run_simple(t->manager, &v, t, "--offline", "list", NULL);
         if (r < 0)
                 return log_error_errno(r, "Failed to run 'systemd-sysupdate list': %m");
 
@@ -1393,7 +1404,7 @@ static int target_method_list_features(sd_bus_message *msg, void *userdata, sd_b
         if (flags != 0)
                 return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "Flags must be 0");
 
-        r = sysupdate_run_simple(&json, t, "--offline", "features", NULL);
+        r = sysupdate_run_simple(t->manager, &json, t, "--offline", "features", NULL);
         if (r < 0)
                 return r;
 
@@ -1501,18 +1512,23 @@ static int target_method_set_feature_enabled(sd_bus_message *msg, void *userdata
         if (r == 0)
                 return 1; /* Will call us back */
 
+        _cleanup_free_ char *dropin_dir = NULL;
+        r = sysupdate_persistent_config_dir(t->manager->runtime_scope, /* root= */ NULL, "sysupdate.d", &dropin_dir);
+        if (r < 0)
+                return r;
+
         /* We assume that no sysadmin will name their config 50-systemd-sysupdate-enabled.conf */
         if (enabled < 0) { /* Reset -> delete the drop-in file */
                 _cleanup_free_ char *path = NULL;
 
-                r = drop_in_file(SYSCONF_DIR "/sysupdate.d", feature, 50, FEATURES_DROPIN_NAME, /* ret_unit_dir= */ NULL, &path);
+                r = drop_in_file(dropin_dir, feature, 50, FEATURES_DROPIN_NAME, /* ret_unit_dir= */ NULL, &path);
                 if (r < 0)
                         return r;
 
                 if (unlink(path) < 0)
                         return -errno;
         } else { /* otherwise, create the drop-in with the right settings */
-                r = write_drop_in_format(SYSCONF_DIR "/sysupdate.d", feature, 50, FEATURES_DROPIN_NAME,
+                r = write_drop_in_format(dropin_dir, feature, 50, FEATURES_DROPIN_NAME,
                                          "# Generated via org.freedesktop.sysupdate1 D-Bus interface\n\n"
                                          "[Feature]\n"
                                          "Enabled=%s\n",
@@ -1524,14 +1540,14 @@ static int target_method_set_feature_enabled(sd_bus_message *msg, void *userdata
         return sd_bus_reply_method_return(msg, /* types= */ NULL);
 }
 
-static int target_list_components(Target *t, char ***ret_components, bool *ret_have_default) {
+static int target_list_components(Manager *m, Target *t, char ***ret_components, bool *ret_have_default) {
         _cleanup_(sd_json_variant_unrefp) sd_json_variant *json = NULL;
         _cleanup_strv_free_ char **components = NULL;
         sd_json_variant *v;
         bool have_default;
         int r;
 
-        r = sysupdate_run_simple(&json, t, "components", NULL);
+        r = sysupdate_run_simple(m, &json, t, "components", NULL);
         if (r < 0)
                 return log_debug_errno(r, "Failed to run 'systemd-sysupdate components': %m");
 
@@ -1793,10 +1809,11 @@ static int manager_on_notify(sd_event_source *s, int fd, uint32_t revents, void 
         return 0;
 }
 
-static int manager_new(Manager **ret) {
+static int manager_new(RuntimeScope scope, Manager **ret) {
         _cleanup_(manager_freep) Manager *m = NULL;
         int r;
 
+        assert(IN_SET(scope, RUNTIME_SCOPE_SYSTEM, RUNTIME_SCOPE_USER));
         assert(ret);
 
         m = new(Manager, 1);
@@ -1804,7 +1821,7 @@ static int manager_new(Manager **ret) {
                 return -ENOMEM;
 
         *m = (Manager) {
-                .runtime_scope = RUNTIME_SCOPE_SYSTEM,
+                .runtime_scope = scope,
         };
 
         r = sd_event_default(&m->event);
@@ -1826,7 +1843,10 @@ static int manager_new(Manager **ret) {
         if (r < 0)
                 log_debug_errno(r, "Failed to allocate memory pressure event source, ignoring: %m");
 
-        r = sd_bus_default_system(&m->bus);
+        if (m->runtime_scope == RUNTIME_SCOPE_USER)
+                r = sd_bus_default_user(&m->bus);
+        else
+                r = sd_bus_default_system(&m->bus);
         if (r < 0)
                 return r;
 
@@ -1867,7 +1887,7 @@ static int manager_enumerate_image_class(Manager *m, TargetClass class) {
                         return r;
                 t->image_type = image->type;
 
-                r = target_list_components(t, /* ret_components= */ NULL, &have);
+                r = target_list_components(m, t, /* ret_components= */ NULL, &have);
                 if (r < 0)
                         return r;
                 if (!have) {
@@ -1889,7 +1909,7 @@ static int manager_enumerate_components(Manager *m) {
         bool have_default;
         int r;
 
-        r = target_list_components(NULL, &components, &have_default);
+        r = target_list_components(m, /* t= */ NULL, &components, &have_default);
         if (r < 0)
                 return r;
 
@@ -2165,26 +2185,28 @@ COMMAND(
         .option_namespace = "service",
         .option_groups =
                 "Options\0"
-                "Bus introspection\0",
+                "Bus introspection\0"
+                "Runtime scope\0",
         .flags = COMMAND_EXPERIMENTAL,
 );
 
 static int run(int argc, char *argv[]) {
         _cleanup_(manager_freep) Manager *m = NULL;
+        RuntimeScope scope = RUNTIME_SCOPE_SYSTEM;
         int r;
 
         log_setup();
 
         r = service_parse_argv(BUS_IMPLEMENTATIONS(&manager_object,
                                                    &log_control_object),
-                               /* runtime_scope= */ NULL,
+                               &scope,
                                argc, argv);
         if (r <= 0)
                 return r;
 
         umask(0022);
 
-        r = manager_new(&m);
+        r = manager_new(scope, &m);
         if (r < 0)
                 return log_error_errno(r, "Failed to allocate manager object: %m");
 

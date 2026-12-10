@@ -164,6 +164,21 @@
         <xi:include href="version-info.xml" xpointer="v257"/></listitem>
       </varlistentry>
 
+      <varlistentry>
+        <term><option>--user</option></term>
+        <term><option>--system</option></term>
+
+        <listitem><para>Selects whether to talk to the per-user instance of
+        <citerefentry><refentrytitle>systemd-sysupdated.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+        running in the calling user's session (which manages resources owned by the user, see the "User
+        Mode" section in
+        <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>),
+        or to the system instance. The latter is the default. <option>--user</option> may not be combined
+        with <option>--reboot</option>.</para>
+
+        <xi:include href="version-info.xml" xpointer="v263"/></listitem>
+      </varlistentry>
+
       <xi:include href="user-system-options.xml" xpointer="host" />
 
       <xi:include href="standard-options.xml" xpointer="no-pager" />

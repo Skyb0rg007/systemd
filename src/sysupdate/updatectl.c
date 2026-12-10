@@ -36,6 +36,7 @@ static bool arg_offline = false;
 static bool arg_now = false;
 static bool arg_ask_password = true;
 static BusTransport arg_transport = BUS_TRANSPORT_LOCAL;
+static RuntimeScope arg_runtime_scope = RUNTIME_SCOPE_SYSTEM;
 static const char *arg_host = NULL;
 
 COMMAND(
@@ -1714,6 +1715,14 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                         arg_host = opts.arg;
                         break;
 
+                OPTION_COMMON_SYSTEM:
+                        arg_runtime_scope = RUNTIME_SCOPE_SYSTEM;
+                        break;
+
+                OPTION_COMMON_USER:
+                        arg_runtime_scope = RUNTIME_SCOPE_USER;
+                        break;
+
                 OPTION_COMMON_NO_PAGER:
                         arg_pager_flags |= PAGER_DISABLE;
                         break;
@@ -1729,6 +1738,10 @@ static int parse_argv(int argc, char *argv[], char ***ret_args) {
                 OPTION_COMMON_INTROSPECT_CLI:
                         return introspect_cli(SD_JSON_FORMAT_OFF);
                 }
+
+        if (arg_runtime_scope == RUNTIME_SCOPE_USER && arg_reboot)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "The --reboot switch may not be combined with --user, as automatic reboots only apply to the booted OS version.");
 
         *ret_args = option_parser_get_args(&opts);
         return 1;
@@ -1748,11 +1761,12 @@ static int run(int argc, char *argv[]) {
         if (r <= 0)
                 return r;
 
-        r = bus_connect_transport(arg_transport, arg_host, RUNTIME_SCOPE_SYSTEM, &bus);
+        r = bus_connect_transport(arg_transport, arg_host, arg_runtime_scope, &bus);
         if (r < 0)
-                return bus_log_connect_error(r, arg_transport, RUNTIME_SCOPE_SYSTEM);
+                return bus_log_connect_error(r, arg_transport, arg_runtime_scope);
 
-        (void) polkit_agent_open_if_enabled(arg_transport, arg_ask_password);
+        if (arg_runtime_scope == RUNTIME_SCOPE_SYSTEM)
+                (void) polkit_agent_open_if_enabled(arg_transport, arg_ask_password);
 
         (void) sd_bus_set_allow_interactive_authorization(bus, arg_ask_password);
 

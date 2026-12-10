@@ -39,6 +39,14 @@
     <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>.
     </para>
 
+    <para><command>systemd-sysupdated</command> may also be run as a user service in the per-user service
+    manager, in which case it is invoked with the <option>--user</option> switch, provides the same API on
+    the user's session bus, and manages resources owned by that user, by invoking
+    <command>systemd-sysupdate --user</command>. It is activated on demand via D-Bus, for example by
+    <command>updatectl --user</command>. See the "User Mode" section in
+    <citerefentry><refentrytitle>systemd-sysupdate</refentrytitle><manvolnum>8</manvolnum></citerefentry>
+    for details.</para>
+
     <para>See
     <citerefentry><refentrytitle>org.freedesktop.sysupdate1</refentrytitle><manvolnum>5</manvolnum></citerefentry>
     and

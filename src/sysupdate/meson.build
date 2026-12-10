@@ -60,6 +60,9 @@ if conf.get('ENABLE_SYSUPDATED') == 1
                      install_dir : dbuspolicydir)
         install_data('org.freedesktop.sysupdate1.service',
                      install_dir : dbussystemservicedir)
+        install_data('org.freedesktop.sysupdate1.service-for-session',
+                     install_dir : dbussessionservicedir,
+                     rename : 'org.freedesktop.sysupdate1.service')
         install_data('org.freedesktop.sysupdate1.policy',
                      install_dir : polkitpolicydir)
 endif

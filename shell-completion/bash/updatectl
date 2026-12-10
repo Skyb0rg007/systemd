@@ -39,6 +39,7 @@ _updatectl() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} words cword
     local -A OPTS=(
         [STANDALONE]='-h --help --version
+                      --system --user
                       --no-pager
                       --no-legend
                       --no-ask-password
